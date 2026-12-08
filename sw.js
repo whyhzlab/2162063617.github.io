@@ -1,7 +1,7 @@
-// Service Worker - vf10be7c4
+// Service Worker - v93fd4808
 // Auto-generated. Do not edit by hand.
 
-const CACHE_VERSION = 'f10be7c4';
+const CACHE_VERSION = '93fd4808';
 const CACHE_TIMESTAMP_HEADER = 'x-stack-cache-time';
 
 const SAME_ORIGIN = self.location.origin;
@@ -10,15 +10,13 @@ const CACHE_PREFIX = `stack:${encodeURIComponent(BASE_URL.pathname)}:`;
 const PRECACHE_NAME = `${CACHE_PREFIX}precache-${CACHE_VERSION}`;
 const PAGE_CACHE_NAME = `${CACHE_PREFIX}pages-${CACHE_VERSION}`;
 const ASSET_CACHE_NAME = `${CACHE_PREFIX}assets-${CACHE_VERSION}`;
+const IMMUTABLE_CACHE_NAME = `${CACHE_PREFIX}immutable-v1`;
 const SW_URL = new URL(self.location.href);
 const SW_PATHNAME = SW_URL.pathname;
 const OFFLINE_URL = new URL('offline/', BASE_URL).pathname;
 const MANIFEST_URL = new URL('manifest.webmanifest', BASE_URL).pathname;
 const MAX_PAGE_ENTRIES = 40;
-// Asset cache holds both fingerprinted (immutable, long-lived) and
-// non-fingerprinted entries (scss/ts/vendor roots, json, images). 300 keeps a
-// comfortable headroom so frequent deploys don't evict still-useful entries;
-// lowering it (e.g. 150) risks re-fetching assets that were already cached.
+// Both the release-specific asset cache and the persistent fingerprint cache are bounded.
 const MAX_ASSET_ENTRIES = 300;
 const MAX_PAGE_AGE_MS = 4 * 60 * 60 * 1000;
 // Cache Storage keys() walks the complete cache. Batch writes so bursts of
@@ -463,14 +461,18 @@ async function matchCachedPage(request) {
 }
 
 async function matchCachedAsset(request) {
-  return matchScopedCache(request, [ASSET_CACHE_NAME, PRECACHE_NAME], response => isCacheableAssetResponse(request, response));
+  return matchScopedCache(request, [assetCacheFor(request), PRECACHE_NAME], response => isCacheableAssetResponse(request, response));
+}
+
+function assetCacheFor(request) {
+  return isFingerprintedAssetPath(getPathname(request.url)) ? IMMUTABLE_CACHE_NAME : ASSET_CACHE_NAME;
 }
 
 function updateAssetCache(request, response) {
   if (isCacheableAssetResponse(request, response)) {
-    return cacheResponse(ASSET_CACHE_NAME, request, response.clone(), MAX_ASSET_ENTRIES);
+    return cacheResponse(assetCacheFor(request), request, response.clone(), MAX_ASSET_ENTRIES);
   }
-  return deleteScopedCache(request, [ASSET_CACHE_NAME, PRECACHE_NAME]);
+  return deleteScopedCache(request, [assetCacheFor(request), PRECACHE_NAME]);
 }
 
 async function refreshAssetCache(request) {
@@ -601,6 +603,20 @@ self.addEventListener('install', (event) => {
   );
 });
 
+async function retireCache(name) {
+  if (name.startsWith(`${CACHE_PREFIX}assets-`) || name.startsWith(`${CACHE_PREFIX}precache-`)) {
+    const previous = await caches.open(name);
+    for (const request of await previous.keys()) {
+      if (!isWithinScope(new URL(request.url)) || !isFingerprintedAssetPath(getPathname(request.url))) continue;
+      const response = await previous.match(request);
+      if (response && isCacheableAssetResponse(request, response)) {
+        await cacheResponse(IMMUTABLE_CACHE_NAME, request, response, MAX_ASSET_ENTRIES);
+      }
+    }
+  }
+  return caches.delete(name);
+}
+
 self.addEventListener('activate', (event) => {
   console.log('[SW] Activating version', CACHE_VERSION);
 
@@ -609,11 +625,8 @@ self.addEventListener('activate', (event) => {
       .then((cacheNames) => Promise.all(
         cacheNames
           .filter((name) => name.startsWith(CACHE_PREFIX)
-            && ![PRECACHE_NAME, PAGE_CACHE_NAME, ASSET_CACHE_NAME].includes(name))
-          .map((name) => {
-            console.log('[SW] Deleting old cache:', name);
-            return caches.delete(name);
-          })
+            && ![PRECACHE_NAME, PAGE_CACHE_NAME, ASSET_CACHE_NAME, IMMUTABLE_CACHE_NAME].includes(name))
+          .map(retireCache)
       ))
       .then(() => self.clients.claim())
   );
@@ -663,13 +676,7 @@ self.addEventListener('fetch', (event) => {
   // 原生 Hugo 图像处理资源带有 `_hu_<hash>`，同样是内容/转换寻址的不可变 URL。
   // 这些 URL 直接 cache-first，避免每次命中后重复 fetch 和 Cache.put；无指纹
   // 入口仍走 network-first 以保证更新及时生效。
-  const fingerprintPattern = /[.-][a-f0-9]{8,}\.(js|css|mjs)$/i;
-  // Hugo's hash is hexadecimal but its length is not a public fixed-width API.
-  const hugoImagePattern = /_hu_[a-f0-9]{8,}\.(avif|webp|jpe?g|png)$/i;
-  const isFingerprinted = fingerprintPattern.test(url.pathname);
-  const isHugoProcessedImage = hugoImagePattern.test(url.pathname);
-
-  if (isFingerprinted || isHugoProcessedImage) {
+  if (isFingerprintedAssetPath(url.pathname)) {
     event.respondWith(handleCacheFirstAsset(event));
     return;
   }
@@ -701,4 +708,4 @@ self.addEventListener('message', (event) => {
   }
 });
 
-console.log('[SW] Service Worker vf10be7c4 loaded');
+console.log('[SW] Service Worker v93fd4808 loaded');
